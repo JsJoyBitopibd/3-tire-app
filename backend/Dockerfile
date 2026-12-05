@@ -10,7 +10,12 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY . .
+# Copy only what the app needs, never the whole folder ("COPY . ."), so a stray
+# secret file (for example a local .env) can never end up inside the image.
+# (SonarQube rule docker:S6470)
+COPY manage.py entrypoint.sh ./
+COPY config ./config
+COPY results ./results
 
 # Strip Windows line endings in case the repo was checked out on Windows.
 RUN sed -i 's/\r$//' entrypoint.sh && chmod +x entrypoint.sh \

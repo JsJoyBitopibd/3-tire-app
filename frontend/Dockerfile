@@ -3,10 +3,13 @@ FROM node:20-alpine AS build
 
 WORKDIR /app
 
-COPY package*.json ./
+COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY . .
+# Copy only the files the build needs, never the whole folder ("COPY . .").
+# (SonarQube rule docker:S6470)
+COPY index.html vite.config.js ./
+COPY src ./src
 RUN npm run build
 
 # ---- Stage 2: serve static files with nginx ----
