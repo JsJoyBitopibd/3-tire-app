@@ -1,47 +1,244 @@
-name: CI
+# CI pipeline for the Result Publishing App.
+#
+#   test-backend --+
+#                  +--> sonarqube (scan + Quality Gate) --> build-push --> update-gitops
+#   test-frontend -+
+#
+# If any job fails (tests or the SonarQube Quality Gate), the jobs after it are skipped,
+# so no image is published and nothing is deployed.
+# This pipeline never talks to Kubernetes: it only changes the image tag in the GitOps repo.
+# Argo CD (inside the cluster) sees that change and deploys it.
+
+name: CI - test, scan, build, publish, update GitOps
 
 on:
-  pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "sonarqube/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-main
+  cancel-in-progress: false
+
+env:
+  # Not secret: the DockerHub account name is public, and it must stay readable in the logs.
+  DOCKERHUB_USERNAME: joyantasarkerjoy
+  GITOPS_REPO: JsJoyBitopibd/result-app-gitops
+  GITOPS_PATH: apps/result-app
 
 jobs:
-  backend:
+  test-backend:
+    name: Test backend (Django + PostgreSQL + Redis)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: results
+          POSTGRES_USER: results
+          POSTGRES_PASSWORD: results
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U results -d results"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_DB: results
+      POSTGRES_USER: results
+      POSTGRES_PASSWORD: results
+      REDIS_URL: redis://localhost:6379/0
+      DJANGO_SECRET_KEY: ci-test-only-not-a-real-secret
     defaults:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - run: pip install -r requirements.txt
-      - run: python manage.py check
-      
-      - run: python manage.py makemigrations --check --dry-run
+          cache-dependency-path: backend/requirements*.txt
 
-  frontend:
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Django system check
+        run: python manage.py check
+
+      - name: Check that no migration is missing
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Run tests with coverage
+        run: |
+          coverage run manage.py test results -v 2
+          coverage report
+          coverage xml
+
+      - name: Save the coverage report for SonarQube
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-coverage
+          path: backend/coverage.xml
+          retention-days: 7
+
+  test-frontend:
+    name: Test frontend (React build)
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npm run build
 
-  manifests:
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build the production bundle
+        run: npm run build
+
+  sonarqube:
+    name: SonarQube scan + Quality Gate
+    needs: [test-backend, test-frontend]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      # The real .env files are not in git; empty ones are enough to build.
-      - run: touch k8s/backend.env k8s/postgres.env
-      - run: kubectl kustomize k8s > /dev/null
+      - name: Check out the code (full history for SonarQube)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Get the backend coverage report
+        uses: actions/download-artifact@v8
+        with:
+          name: backend-coverage
+          path: backend
+
+      - name: Scan backend and wait for the Quality Gate
+        uses: SonarSource/sonarqube-scan-action@v8
+        with:
+          projectBaseDir: backend
+          args: >
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Scan frontend and wait for the Quality Gate
+        uses: SonarSource/sonarqube-scan-action@v8
+        with:
+          projectBaseDir: frontend
+          args: >
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  build-push:
+    name: Build and publish images
+    needs: sonarqube
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Make a unique image tag from the commit (first 7 characters)
+        id: tag
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push the backend image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          push: true
+          tags: ${{ env.DOCKERHUB_USERNAME }}/result-backend:${{ steps.tag.outputs.tag }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build and push the frontend image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{ env.DOCKERHUB_USERNAME }}/result-frontend:${{ steps.tag.outputs.tag }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  update-gitops:
+    name: Update image tags in the GitOps repo
+    needs: build-push
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.build-push.outputs.tag }}
+    steps:
+      - name: Check out the GitOps repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+
+      - name: Make sure kustomize is available
+        run: |
+          if ! command -v kustomize >/dev/null; then
+            curl -fsSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
+            sudo mv kustomize /usr/local/bin/
+          fi
+          kustomize version
+
+      - name: Set the new image tags
+        working-directory: gitops/${{ env.GITOPS_PATH }}
+        run: |
+          kustomize edit set image "${DOCKERHUB_USERNAME}/result-backend:${TAG}"
+          kustomize edit set image "${DOCKERHUB_USERNAME}/result-frontend:${TAG}"
+          echo "--- kustomization.yaml after the update ---"
+          cat kustomization.yaml
+
+      - name: Commit and push to the GitOps repo
+        working-directory: gitops
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet; then
+            echo "Image tags already set to ${TAG}; nothing to commit."
+            exit 0
+          fi
+          git commit -am "ci: deploy result-app images ${TAG} (from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7})"
+          git push

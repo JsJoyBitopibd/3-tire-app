@@ -1,0 +1,2 @@
+# Extra packages used only by the CI pipeline (not inside the Docker image).
+coverage>=7.6,<8
