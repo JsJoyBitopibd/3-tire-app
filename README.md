@@ -7,12 +7,12 @@ Capstone project for **Mastering DevOps, Batch 13**, by **Joyanta Sarker Joy**. 
 ## Architecture
 
 ```mermaid
-flowchart LR
-    subgraph ec2["AWS EC2 m7i-flex.large · Ubuntu · kubeadm single node"]
-        sonar["SonarQube<br/>Docker Compose, :9000"]
+flowchart TB
+    subgraph ec2["AWS EC2 m7i-flex.large · kubeadm single node"]
+        sonar["SonarQube<br/>Docker Compose :9000"]
         argo["Argo CD<br/>UI :30443"]
         subgraph ns["namespace result-app"]
-            fe["frontend<br/>nginx + React<br/>NodePort 30080"] --> be["backend<br/>Django + gunicorn<br/>:8000"]
+            fe["frontend<br/>nginx + React<br/>NodePort 30080"] --> be["backend<br/>Django + gunicorn :8000"]
             be --> pg[("postgres-0<br/>StatefulSet + PVC")]
             be --> rd[("redis-0<br/>StatefulSet + PVC")]
         end
@@ -20,9 +20,9 @@ flowchart LR
 
     dev["Developer"] -->|git push| app["GitHub<br/>3-tire-app"]
     app --> ci["GitHub Actions<br/>ci.yml"]
-    ci -->|scan + Quality Gate| sonar
-    ci -->|push images tagged with commit| hub["DockerHub"]
-    ci -->|commit new image tag| gitops["GitHub<br/>result-app-gitops"]
+    ci -->|1 scan + Quality Gate| sonar
+    ci -->|2 push images| hub["DockerHub"]
+    ci -->|3 commit new tag| gitops["GitHub<br/>result-app-gitops"]
     gitops -->|checked every 60 s| argo
     argo -->|sync · prune · self-heal| ns
     hub -.->|image pull| ns
