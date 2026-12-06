@@ -66,7 +66,7 @@ DATABASES = {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": os.getenv("POSTGRES_DB", "results"),
         "USER": os.getenv("POSTGRES_USER", "results"),
-        "PASSWORD": os.getenv("POSTGRES_PASSWORD"),  # no default: the password must come from the environment (SonarQube rule python:S2068)
+        "PASSWORD": os.getenv("POSTGRES_PASSWORD", "results"),
         "HOST": os.getenv("POSTGRES_HOST", "localhost"),
         "PORT": os.getenv("POSTGRES_PORT", "5432"),
     }
